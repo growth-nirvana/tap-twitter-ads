@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.2.1-aria.1 (growth-nirvana `aria` branch, for Aria's x_ads connector)
+  * X Ads API v12 on ads-api.x.com (the twitter-ads SDK pins v11 on ads-api.twitter.com).
+  * `full_entities`: entity streams read every entity each run (not only those updated since the bookmark).
+  * `accounts` rows carry `account_id`; campaigns and line items gain v12 fields (effective_status, goal, pay_by, ...).
+  * Reports: `end_date`; a first sync (no bookmark) starts exactly at `start_date`; DAY windows are no longer widened a day each side; `flat: true` reports give one row per entity, placement and day with `date` (the account's day) and every metric at the top level; per-report `metric_groups`.
+  * Async jobs: a FAILED job, or jobs unfinished after 15 minutes, fail the report instead of leaving its window empty.
+  * Country and platform targeting lookups only for segmented reports; HTTP 400 is no longer retried; `check_credentials: false` discovers offline.
+
 ## 1.2.1
   * Improved error handling and retry logic [#48](https://github.com/singer-io/tap-twitter-ads/pull/48)
 

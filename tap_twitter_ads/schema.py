@@ -85,6 +85,30 @@ def make_replication_key_automatic(mdata, schema, replication_keys):
 
     return metadata.to_list(mdata)
 
+FLAT_REPORT_FIRST = {
+    '__sdc_dimensions_hash_key': {'type': ['null', 'string']},
+    'date': {'type': ['null', 'string'], 'format': 'date'},
+    'start_time': {'type': ['null', 'string'], 'format': 'date-time'},
+    'end_time': {'type': ['null', 'string'], 'format': 'date-time'},
+}
+
+
+def flat_report_schema(nested):
+    """(aria) A report's resolved nested schema as flat_report rows have it."""
+    properties = dict(FLAT_REPORT_FIRST)
+    nested_properties = nested.get('properties', {})
+    dimensions = (nested_properties.get('dimensions') or {}).get('properties', {})
+    for key, value in dimensions.items():
+        if key not in ('report_name', 'start_time', 'end_time'):
+            properties[key] = value
+    for key, value in nested_properties.items():
+        if key in FLAT_REPORT_FIRST or key == 'dimensions':
+            continue
+        for metric, metric_schema in (value.get('properties') or {}).items():
+            properties[metric] = metric_schema
+    return {'type': ['null', 'object'], 'additionalProperties': False, 'properties': properties}
+
+
 def get_schemas(reports):
     schemas = {}
     field_metadata = {}
@@ -187,6 +211,7 @@ def get_schemas(reports):
         # Replace $ref nodes with reference nodes in schema
         schema = singer.resolve_schema_references(schema, refs)
 
+
         # If NO_SEGMENT, then remove Segment fields
         if report_segment == 'NO_SEGMENT':
             schema['properties']['dimensions'].pop('segmentation_type', None)
@@ -198,6 +223,14 @@ def get_schemas(reports):
         #   Docs ^^ say 'PLATFORMS Only' Segmentation; but CONVERSION_TAGS segment only allow WEB_CONVERSION metrics
         if report_segment not in ('NO_SEGMENT', 'PLATFORMS', 'CONVERSION_TAGS'):
             schema['properties'].pop('web_conversion', None)
+
+        # (aria) flat: one row per entity, placement and day, dimensions and metrics at the top
+        # level, with the account's day as `date` (transform.flatten_report_record).
+        if report.get('flat'):
+            schema = flat_report_schema(schema)
+            if report_segment == 'NO_SEGMENT':
+                for key in ('segmentation_type', 'segment_name', 'segment_value', 'country', 'platform'):
+                    schema['properties'].pop(key, None)
 
         schemas[report_name] = schema
         mdata = metadata.new()

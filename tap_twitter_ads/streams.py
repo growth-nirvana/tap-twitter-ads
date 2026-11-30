@@ -20,19 +20,42 @@ import functools
 import pytz
 from singer import metrics, metadata, Transformer, utils
 from urllib.parse import urlparse
-from twitter_ads import API_VERSION
+from tap_twitter_ads.api import API_VERSION, ADS_API_DOMAIN
 from twitter_ads.cursor import Cursor
 from twitter_ads.http import Request
 from twitter_ads.error import Error
 from twitter_ads.utils import split_list
 from singer.utils import strptime_to_utc
 from datetime import datetime, timedelta
-from tap_twitter_ads.transform import transform_record, transform_report
+from tap_twitter_ads.transform import transform_record, transform_report, flatten_report_record
 import copy
 from tap_twitter_ads.exceptions import raise_for_error
 from tap_twitter_ads.exceptions import TwitterAdsBackoffError
 
 BOOKMARK_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
+# (aria) Status checks of a report's async jobs, 15 seconds apart (60: 15 minutes), before the
+# report fails rather than load without them.
+ASYNC_STATUS_CHECKS = 60
+# (aria) full_entities: entity streams read from here, so every entity comes each run.
+FULL_START = "1970-01-01T00:00:00Z"
+
+
+def local_midnight(day, timezone, days_after=0):
+    """(aria) Midnight in the account's time zone of a config date's calendar day ("2026-11-29" or
+    "2026-11-29T00:00:00Z": the day as written, never shifted by its UTC offset), plus days_after."""
+    value = datetime.strptime(str(day)[:10], '%Y-%m-%d') + timedelta(days=days_after)
+    return timezone.localize(value)
+
+
+def truthy(value):
+    return str(value).strip().lower() in ('true', '1', 'yes')
+
+
+def full_entities(tap_config, stream_name):
+    """(aria) Read every entity of the stream, not only those updated since the bookmark: a
+    loader that replaces an account's rows each run needs them all. Not tweets (bookmarked per
+    sub type)."""
+    return truthy(tap_config.get('full_entities', 'false')) and stream_name != 'tweets'
 LOGGER = singer.get_logger()
 
 # Currently syncing sets the stream currently being delivered in the state.
@@ -100,7 +123,7 @@ class TwitterAds:
     pagination = False
     parent_path = None
     parent_id_field = None
-    url = "https://ads-api.twitter.com"
+    url = ADS_API_DOMAIN
     
     # Reference: https://developer.twitter.com/en/docs/ads/campaign-management/overview/placements#placements
     PLACEMENTS = [
@@ -323,6 +346,8 @@ class TwitterAds:
         last_datetime = self.get_bookmark(state, stream_name, start_date, account_id)
         if not last_datetime or last_datetime is None:
             last_datetime = start_date
+        if full_entities(tap_config, stream_name):
+            last_datetime = FULL_START
 
         # NOTE: Risk of syncing indefinitely and never getting bookmark
         max_bookmark_value = last_datetime
@@ -456,6 +481,9 @@ class TwitterAds:
                             # Add account_id to record
                             if add_account_id:
                                 prepared_record['account_id'] = account_id
+                            elif stream_name == 'accounts':
+                                # (aria) every row names its account
+                                prepared_record['account_id'] = record_dict.get('id')
 
                         # Transform record with Singer Transformer
                         with Transformer() as transformer:
@@ -507,6 +535,8 @@ class TwitterAds:
 
                         # Bookmark for child stream
                         child_last_datetime = self.get_bookmark(state, child_stream_name, start_date, account_id)
+                        if full_entities(tap_config, child_stream_name):
+                            child_last_datetime = FULL_START
                         child_last_dttm = strptime_to_utc(child_last_datetime)
 
                         child_max_bookmark_value = None
@@ -658,14 +688,30 @@ class Reports(TwitterAds):
         LOGGER.info('Account ID: {} - timezone: {}'.format(account_id, tzone))
 
         # Bookmark datetimes
-        last_datetime = self.get_bookmark(state, report_name, start_date, account_id)
-        last_dttm = strptime_to_utc(last_datetime).astimezone(timezone)
-        max_bookmark_value = last_datetime
+        bookmark = self.get_bookmark(state, report_name, None, account_id)
+        last_datetime = bookmark or start_date
+        if bookmark:
+            last_dttm = strptime_to_utc(bookmark).astimezone(timezone)
+        else:
+            last_dttm = local_midnight(start_date, timezone)
+        max_bookmark_value = strptime_to_utc(last_datetime).strftime(BOOKMARK_FORMAT)
 
         # Get absolute start and end times
+        # (aria) The attribution window (lookback) applies from a bookmark: a first sync, or a
+        # history chunk with no state, starts exactly at start_date. end_date (optional) ends
+        # the report there instead of now.
         attribution_window = int(tap_config.get('attribution_window', '14'))
+        end_dttm = None
+        if tap_config.get('end_date'):
+            end_dttm = local_midnight(tap_config['end_date'], timezone, days_after=1)
         abs_start, abs_end = self.get_absolute_start_end_time(
-            report_granularity, timezone, last_dttm, attribution_window)
+            report_granularity, timezone, last_dttm, attribution_window,
+            from_bookmark=bool(bookmark), end_dttm=end_dttm)
+        if abs_start >= abs_end:
+            LOGGER.info('Report: {} - nothing to read: start {} is not before end {}'.format(
+                report_name, abs_start, abs_end))
+            return 0
+        flat = truthy(report_config.get('flat', False))
 
         # Initialize date window
         if report_segment:
@@ -685,8 +731,16 @@ class Reports(TwitterAds):
         while window_start != abs_end:
             entity_id_sets = []
             entity_ids = []
-            window_start_rounded, window_end_rounded = self.round_times(
-                report_granularity, timezone, window_start, window_end)
+            if report_granularity == 'HOUR':
+                window_start_rounded, window_end_rounded = self.round_times(
+                    report_granularity, timezone, window_start, window_end)
+            else:
+                # (aria) the window as computed (account-zone midnights), not widened by a day on
+                # each side: a run reads exactly its days. A window end that DST moved off
+                # midnight is floored to it.
+                window_start_rounded = self.remove_hours_local(window_start, timezone)
+                window_end_rounded = window_end if window_end == abs_end else \
+                    self.remove_hours_local(window_end, timezone)
             window_start_str = window_start_rounded.strftime('%Y-%m-%dT%H:%M:%S%z')
             window_end_str = window_end_rounded.strftime('%Y-%m-%dT%H:%M:%S%z')
 
@@ -758,7 +812,8 @@ class Reports(TwitterAds):
 
             # ASYNC report POST requests
             # Get metric_groups for report_entity and report_egment
-            metric_groups = self.get_entity_metric_groups(report_entity, report_segment)
+            metric_groups = report_config.get('metric_groups') or \
+                self.get_entity_metric_groups(report_entity, report_segment)
 
             # Set sub_type and sub_type_ids for sub_type loop
             if report_segment in ('LOCATIONS', 'METROS', 'POSTAL_CODES', 'REGIONS'):
@@ -847,6 +902,8 @@ class Reports(TwitterAds):
                 # TRANSFORM REPORT DATA
                 transformed_data = []
                 transformed_data = transform_report(report_name, async_data, account_id)
+                if flat:
+                    transformed_data = [flatten_report_record(r, timezone) for r in transformed_data]
                 # LOGGER.info('transformed_data = {}'.format(transformed_data)) # COMMENT OUT
                 if transformed_data is None or transformed_data == []:
                     LOGGER.info('Report: {} - NO TRANSFORMED DATA for URL: {}'.format(
@@ -881,7 +938,7 @@ class Reports(TwitterAds):
             self.write_bookmark(state, report_name, max_bookmark_value, account_id)
 
             # Increment date window
-            window_start = window_end
+            window_start = window_end if report_granularity == 'HOUR' else window_end_rounded
             window_end = window_start + timedelta(days=date_window_size)
             if window_end > abs_end:
                 window_end = abs_end
@@ -957,14 +1014,31 @@ class Reports(TwitterAds):
 
     # Determine absolute start and end times w/ attribution_window constraint
     # abs_start/end and window_start/end must be rounded to nearest hour or day (granularity)
-    def get_absolute_start_end_time(self, report_granularity, timezone, last_dttm, attribution_window):
+    def get_absolute_start_end_time(self, report_granularity, timezone, last_dttm, attribution_window,
+                                    from_bookmark=True, end_dttm=None):
+        """Rounded [start, end) of a report run.
+
+        From a bookmark (an instant): back to the attribution window (lookback) before the end
+        when the bookmark is inside it, then rounded down a day (hour) as the tap always did.
+        (aria) Without one, last_dttm is start_date's own midnight in the account's zone and the
+        report starts there. end_dttm (aria): the midnight after end_date's day in the account's
+        zone, the exclusive end, unless now is earlier.
+        """
         now_dttm = utils.now().astimezone(timezone)
-        delta_days = (now_dttm - last_dttm).days
-        if delta_days < attribution_window:
-            start = now_dttm - timedelta(days=attribution_window)
+        end = now_dttm if end_dttm is None or end_dttm > now_dttm else end_dttm
+        if from_bookmark:
+            delta_days = (end - last_dttm).days
+            if delta_days < attribution_window:
+                start = end - timedelta(days=attribution_window)
+            else:
+                start = last_dttm
+            abs_start, _ = self.round_times(report_granularity, timezone, start, None)
         else:
-            start = last_dttm
-        abs_start, abs_end = self.round_times(report_granularity, timezone, start, now_dttm)
+            abs_start = last_dttm
+        if end is end_dttm:
+            abs_end = end_dttm
+        else:
+            _, abs_end = self.round_times(report_granularity, timezone, None, end)
         return abs_start, abs_end
 
 
@@ -1137,7 +1211,7 @@ class Reports(TwitterAds):
         jobs_still_running = True # initialize
         j = 1 # job status check counter
         async_results_urls = []
-        while len(queued_job_ids) > 0 and jobs_still_running and j <= 20:
+        while len(queued_job_ids) > 0 and jobs_still_running and j <= ASYNC_STATUS_CHECKS:
             # Wait 15 sec for async reports to finish
             wait_sec = 15
             LOGGER.info('Report: {} - Waiting {} sec for async job(s) to finish'.format(
@@ -1176,9 +1250,17 @@ class Reports(TwitterAds):
                     # LOGGER.info('job_results_url = {}'.format(job_results_url)) # COMMENT OUT
                     # Remove job_id from queued_job_ids
                     queued_job_ids.remove(job_id)
+                elif job_status in ('FAILED', 'CANCELLED', 'EXPIRED'):
+                    # (aria) a failed job is a failed report, never a silently missing window
+                    raise RuntimeError('Report: {} - async job {} {} (account {})'.format(
+                        report_name, job_id, job_status, account_id))
                 # End: async_job_status in async_job_statuses
             j = j + 1 # increment job status check counter
             # End: async_job_status in async_job_statuses
+        if queued_job_ids:
+            # (aria) jobs X had not finished: their rows would be missing from the window
+            raise RuntimeError('Report: {} - async jobs {} not finished after {} checks (account {})'.format(
+                report_name, ','.join(map(str, queued_job_ids)), ASYNC_STATUS_CHECKS, account_id))
         return async_results_urls
 
 # Reference: https://developer.twitter.com/en/docs/ads/campaign-management/api-reference/accounts#accounts

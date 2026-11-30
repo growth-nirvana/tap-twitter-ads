@@ -9,6 +9,7 @@ from singer import metadata, utils
 from tap_twitter_ads.discover import discover
 from tap_twitter_ads.sync import sync as _sync
 from tap_twitter_ads.streams import TwitterAds
+import tap_twitter_ads.api  # noqa: F401  (API v12 on ads-api.x.com)
 
 
 LOGGER = singer.get_logger()
@@ -42,9 +43,17 @@ def check_credentials(client, twitter_ads_client, account_ids):
         raise Exception(error_message) from None
 
 
-def do_discover(reports, client, account_ids):
+def account_ids_text(account_ids):
+    """account_ids as the comma-delimited text the tap reads (a JSON list is accepted too)."""
+    if isinstance(account_ids, (list, tuple)):
+        return ','.join(str(a) for a in account_ids)
+    return account_ids or ''
+
+
+def do_discover(reports, client, account_ids, check=True):
     LOGGER.info('Starting discover')
-    check_credentials(client, TwitterAds(), account_ids) # validating credentials
+    if check:
+        check_credentials(client, TwitterAds(), account_ids) # validating credentials
     catalog = discover(reports)
     json.dump(catalog.to_dict(), sys.stdout, indent=2)
     LOGGER.info('Finished discover')
@@ -75,7 +84,9 @@ def main():
             'retry_max': 10,
             'retry_delay': 60000, # milliseconds, wait 1 minute for each retry
             # Error codes: https://developer.twitter.com/en/docs/basics/response-codes
-            'retry_on_status': [400, 420, 500, 502, 503, 504],
+            # (aria) not 400: a bad request fails the same way each time, and retrying it ten
+            # times a minute apart only delays the error.
+            'retry_on_status': [420, 500, 502, 503, 504],
             'retry_on_timeouts': True,
             'timeout': request_timeout}) # connect and read timeout in seconds
     state = {}
@@ -85,9 +96,12 @@ def main():
     catalog = parsed_args.catalog
 
     reports = config.get('reports', {})
+    config['account_ids'] = account_ids_text(config.get('account_ids'))
 
     if parsed_args.discover:
-        do_discover(reports, client, config.get("account_ids"))
+        # (aria) check_credentials: false discovers without calling X (the catalog is static).
+        check = str(config.get('check_credentials', 'true')).lower() != 'false'
+        do_discover(reports, client, config.get("account_ids"), check)
     elif parsed_args.catalog:
         _sync(client=client,
              config=config,

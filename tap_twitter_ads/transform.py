@@ -162,6 +162,35 @@ def transform_report(report_name, report_data, account_id):
     return report_records
 
 
+# (aria) Metric groups a report row nests its metrics under (transform_report).
+SEGMENT_KEYS = ('segmentation_type', 'segment_name', 'segment_value', 'country', 'platform')
+METRIC_GROUPS = ('engagement', 'billing', 'video', 'media', 'web_conversion', 'mobile_conversion')
+
+
+def flatten_report_record(record, timezone):
+    """(aria) One flat row per entity, placement and interval: the dimensions and every metric at the
+    top level (as Fivetran's Twitter Ads reports are), and `date`, the interval's day in the account's
+    time zone (start_time is UTC; X reports days in the account's zone)."""
+    dimensions = record.get('dimensions') or {}
+    start = strptime_to_utc(record['start_time'])
+    out = {
+        '__sdc_dimensions_hash_key': record.get('__sdc_dimensions_hash_key'),
+        'date': start.astimezone(timezone).strftime('%Y-%m-%d'),
+        'start_time': record.get('start_time'),
+        'end_time': record.get('end_time'),
+    }
+    for key, value in dimensions.items():
+        if key in ('report_name', 'start_time', 'end_time'):
+            continue
+        if value is None and key in SEGMENT_KEYS:
+            continue  # an unsegmented report has no such columns
+        out[key] = value
+    for group in METRIC_GROUPS:
+        for key, value in (record.get(group) or {}).items():
+            out[key] = value
+    return out
+
+
 # Transform for record in sync_endpoint
 def transform_record(stream_name, record):
     new_record = record

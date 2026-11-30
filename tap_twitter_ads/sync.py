@@ -3,12 +3,15 @@ from urllib.parse import urlparse
 import singer
 from singer import metrics, metadata, Transformer, utils
 from singer.utils import strptime_to_utc
-from twitter_ads import API_VERSION
+from tap_twitter_ads.api import API_VERSION, ADS_API_DOMAIN
 from twitter_ads.utils import split_list
 from tap_twitter_ads.transform import transform_record, transform_report
 from tap_twitter_ads.streams import STREAMS, update_currently_syncing, Reports
 
 LOGGER = singer.get_logger()
+
+# Report segments whose async jobs are asked per country or per platform targeting value.
+TARGETING_SEGMENTS = ('LOCATIONS', 'METROS', 'POSTAL_CODES', 'REGIONS', 'DEVICES', 'PLATFORM_VERSIONS')
 
 # Sync - main function to loop through select streams to sync_endpoints and sync_reports
 def sync(client, config, catalog, state):
@@ -98,10 +101,15 @@ def sync(client, config, catalog, state):
             update_currently_syncing(state, None)
 
         # GET country_ids and platform_ids (targeting values) - only if reports exist
-        if report_streams != []:
+        # (aria) and only when a selected report is segmented by country or platform: the
+        # lookups are calls the unsegmented reports never use.
+        reports_obj = Reports()
+        country_ids = []
+        platform_ids = []
+        needs_targeting = any(
+            r.get('name') in report_streams and r.get('segment') in TARGETING_SEGMENTS for r in reports)
+        if needs_targeting:
             # GET country_ids (targeting_values) based on config country_codes
-            country_ids = []
-            reports_obj = Reports()
             country_path = 'targeting_criteria/locations'
             for country_code in country_code_list:
                 country_params = {
